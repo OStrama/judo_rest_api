@@ -4,6 +4,7 @@ import asyncio
 import logging
 from datetime import timedelta
 
+from homeassistant.components.sensor import SensorStateClass
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.translation import async_get_translations
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
@@ -15,6 +16,10 @@ from .restobject import RestAPI, RestObject
 
 logging.basicConfig()
 log = logging.getLogger(__name__)
+
+# A lower reading of a total_increasing counter is accepted as a genuine
+# counter reset only after it has been reported this many times in a row.
+COUNTER_ROLLBACK_ACCEPT_AFTER = 3
 
 
 class MyCoordinator(DataUpdateCoordinator):
@@ -46,6 +51,7 @@ class MyCoordinator(DataUpdateCoordinator):
         self._number_of_items = len(api_items)
         self._config_entry = p_config_entry
         self._cached_device_info = {}
+        self._rollback_counts: dict[str, int] = {}
 
     async def get_value(self, rest_item: RestItem):
         """Read a value from the rest API"""
@@ -59,6 +65,7 @@ class MyCoordinator(DataUpdateCoordinator):
         else:
             val = await ro.value
             if val is not None:
+                val = self._filter_counter_rollback(rest_item, val)
                 log.debug(
                     "Set Value %s for Item %s", str(val), rest_item.translation_key
                 )
@@ -66,6 +73,48 @@ class MyCoordinator(DataUpdateCoordinator):
             else:
                 log.warning("None value for Item %s ignored", rest_item.translation_key)
         return rest_item.state
+
+    def _filter_counter_rollback(self, rest_item: RestItem, val):
+        """Suppress transient rollbacks of total_increasing counters.
+
+        After a reconnect the device sometimes reports stale or zeroed
+        counter values (e.g. total water 31623 l -> 0 l) for a short
+        time. Passing them through makes the recorder book a huge
+        negative consumption in the long-term statistics. Keep the last
+        known value instead, and accept a lower reading only once it has
+        been reported COUNTER_ROLLBACK_ACCEPT_AFTER times in a row,
+        which indicates a genuine counter reset.
+        """
+        params = rest_item.params or {}
+        if params.get("stateclass") is not SensorStateClass.TOTAL_INCREASING:
+            return val
+        old = rest_item.state
+        if not isinstance(val, (int, float)) or not isinstance(old, (int, float)):
+            return val
+        key = rest_item.translation_key
+        if val >= old:
+            self._rollback_counts.pop(key, None)
+            return val
+        count = self._rollback_counts.get(key, 0) + 1
+        if count >= COUNTER_ROLLBACK_ACCEPT_AFTER:
+            self._rollback_counts.pop(key, None)
+            log.warning(
+                "Accepting lower value %s for counter %s after %s consecutive readings (genuine counter reset)",
+                val,
+                key,
+                count,
+            )
+            return val
+        self._rollback_counts[key] = count
+        log.warning(
+            "Ignoring transient counter rollback for %s: got %s, keeping %s (%s/%s)",
+            key,
+            val,
+            old,
+            count,
+            COUNTER_ROLLBACK_ACCEPT_AFTER,
+        )
+        return old
 
     def get_value_from_item(self, translation_key: str):
         """Read a value from another rest item"""
